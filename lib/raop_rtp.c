@@ -377,7 +377,9 @@ raop_rtp_process_events(raop_rtp_t *raop_rtp, void *cb_data)
     }
 
     if (progress_changed) {
-        if (raop_rtp->callbacks.audio_set_progress) {
+        if (raop_rtp->alac_stream && raop_rtp->callbacks.alac_progress) {
+            raop_rtp->callbacks.alac_progress(raop_rtp->alac_stream, progress_start, progress_curr, progress_end);
+        } else if (raop_rtp->callbacks.audio_set_progress) {
             raop_rtp->callbacks.audio_set_progress(raop_rtp->callbacks.cls, progress_start, progress_curr, progress_end);
         }
     }
@@ -512,9 +514,11 @@ raop_rtp_thread_udp(void *arg)
                 void *payload = NULL;
                 unsigned int payload_size;
                 uint64_t timestamp;
-                while ((payload = raop_buffer_dequeue(raop_rtp->buffer, &payload_size, &timestamp, no_resend))) {
+                uint32_t payload_rtp_timestamp;
+                while ((payload = raop_buffer_dequeue_with_rtp(raop_rtp->buffer, &payload_size, &timestamp,
+                                                              &payload_rtp_timestamp, no_resend))) {
                     if (raop_rtp->alac_stream) {
-                        raop_rtp->callbacks.alac_process(raop_rtp->alac_stream, payload, payload_size);
+                        raop_rtp->callbacks.alac_process(raop_rtp->alac_stream, payload, payload_size, payload_rtp_timestamp);
                         free(payload);
                         continue;
                     }

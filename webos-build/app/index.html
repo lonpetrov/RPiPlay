@@ -44,7 +44,7 @@ html, body {
 }
 .music-caption {
     position: absolute; bottom: 5vh; left: 5vw;
-    max-width: 84vw;
+    max-width: 66vw;
     box-sizing: border-box;
     padding: 1.9vh 2.8vw 2.2vh;
     border-radius: 2.7vh;
@@ -55,6 +55,24 @@ html, body {
 .music-title, .music-idle { font-size: 4.8vh; color: #fff; }
 .music-artist { margin-top: 0.6vh; font-size: 3.5vh; color: #f0f0f0; }
 .music-album { margin-top: 0.4vh; font-size: 3vh; color: #c9c9ce; }
+.music-lyrics {
+    position: absolute; top: 7vh; bottom: 25vh; left: 8vw; right: 8vw;
+    color: #fff; text-align: center; overflow: hidden;
+    display: none;
+}
+.music-lyrics-line {
+    font: 3.6vh sans-serif; color: #a8a9b2;
+    margin: 2vh 0; line-height: 1.3; word-wrap: break-word;
+    max-height: 12vh; overflow: hidden;
+}
+.music-lyrics-line.active { font-size: 5.5vh; font-weight: bold; color: #fff; max-height: 20vh; }
+.music-lyrics-message { position: absolute; top: 38%; left: 0; right: 0; font: 4vh sans-serif; color: #ccc; }
+.music-lyrics-switch {
+    position: absolute; right: 4vw; bottom: 3vh;
+    font: 2.6vh sans-serif; color: white; padding: 1vh 2vw;
+    background: #263c69; border: 1px solid #728dc5; border-radius: 1vh;
+    cursor: pointer;
+}
 #menu { width: 1100px; margin: 50px auto 0; text-align: left; font-size: 32px; }
 #menu .row { padding: 18px 30px; margin: 8px 0; border-radius: 10px; background: #1b1b1b; }
 #menu .row.sel { background: #2f5fd0; }
@@ -518,12 +536,252 @@ function releasePlayer() {
 
 var music = null;
 
+/* The provider is contacted only while Lyrics is enabled. No audio or device
+ * identifiers are sent, just the currently displayed track information. */
+var lyricsRequestAllowedAt = 0;
+
+function parseSyncedLyrics(text) {
+    var result = [];
+    if (typeof text !== "string" || text.length > 65536) return result;
+    var offsetMatch = /\[offset:([+-]?\d+)\]/i.exec(text);
+    var offset = offsetMatch ? Math.max(-60, Math.min(60, Number(offsetMatch[1]) / 1000)) : 0;
+    var rows = text.split(/\r?\n/);
+    for (var i = 0; i < rows.length && result.length < 1000; i++) {
+        var row = rows[i], times = [], match;
+        var pattern = /\[(\d{1,3}):([0-5]\d)(?:[.:](\d{1,3}))?\]/g;
+        while ((match = pattern.exec(row)) && times.length < 20) {
+            var fraction = match[3] ? Number("0." + match[3]) : 0;
+            times.push(Math.max(0, Number(match[1]) * 60 + Number(match[2]) + fraction + offset));
+        }
+        if (!times.length) continue;
+        var line = row.replace(/\[\d{1,3}:[0-5]\d(?:[.:]\d{1,3})?\]/g, "").trim().slice(0, 512);
+        for (var j = 0; j < times.length && result.length < 1000; j++) {
+            result.push({time:times[j], text:line, order:result.length});
+        }
+    }
+    result.sort(function (a, b) { return a.time - b.time || a.order - b.order; });
+    // Several releases timestamp multiple lines together; show them together.
+    var merged = [];
+    for (var k = 0; k < result.length; k++) {
+        var previous = merged[merged.length - 1];
+        if (previous && previous.time === result[k].time) {
+            previous.text = (previous.text + " " + result[k].text).trim().slice(0, 512);
+        } else merged.push(result[k]);
+    }
+    return merged;
+}
+
+function lyricsLineAt(lines, position) {
+    var lo = 0, hi = lines.length;
+    while (lo < hi) {
+        var mid = (lo + hi) >>> 1;
+        if (lines[mid].time <= position) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo - 1;
+}
+
+/* Use the actual Web Audio schedule so an empty buffer or a paused sender
+ * freezes the displayed position instead of advancing on a wall clock. */
+function rememberLyricsSegment(state, position, duration, start, length) {
+    var segments = state.lyricsSegments;
+    var now = state.context.currentTime;
+    while (segments.length > 1 && segments[1].end <= now) segments.shift();
+    segments.push({start:start, end:start + length,
+                   position:position === 0xffffffff ? null : position / 44100,
+                   duration:duration ? duration / 44100 : null});
+    if (segments.length > 64) segments.shift();
+}
+
+function currentLyricsClock(state) {
+    var now = state.context.currentTime, previous = null;
+    var segments = state.lyricsSegments;
+    for (var i = 0; i < segments.length; i++) {
+        var segment = segments[i];
+        if (now < segment.start) break;
+        previous = segment;
+        if (now < segment.end) break;
+    }
+    if (!previous || previous.position === null) return null;
+    var position = previous.position + Math.max(0, Math.min(now, previous.end) - previous.start);
+    return {position:previous.duration ? Math.min(position, previous.duration) : position,
+            duration:previous.duration};
+}
+
+function cancelLyricsRequest(state) {
+    clearTimeout(state.lyricsDebounce);
+    state.lyricsDebounce = null;
+    var request = state.lyricsRequest;
+    state.lyricsRequest = null;
+    if (request) request.abort();
+}
+
+function resetLyricsTrack(state) {
+    cancelLyricsRequest(state);
+    state.lyricsLines = [];
+    state.lyricsPlain = false;
+    state.lyricsPage = 0;
+    state.lyricsCompleted = false;
+    state.lyricsStatus = "";
+    state.lyricsRenderKey = null;
+    if (state.lyricsVisible) scheduleLyricsRequest(state);
+}
+
+function scheduleLyricsRequest(state) {
+    if (!state.lyricsVisible || state.lyricsRequest || state.lyricsDebounce || state.lyricsCompleted) return;
+    if (!state.title.textContent || !state.artist.textContent) {
+        state.lyricsStatus = "Waiting for track information";
+        renderLyrics(state);
+        return;
+    }
+    state.lyricsStatus = "Finding lyrics...";
+    renderLyrics(state);
+    // Debounce metadata changes and stay below the provider's rate limit.
+    state.lyricsDebounce = setTimeout(function () {
+        state.lyricsDebounce = null;
+        if (music !== state || !state.lyricsVisible) return;
+        requestLyrics(state);
+    }, Math.max(500, lyricsRequestAllowedAt - Date.now()));
+}
+
+function requestLyrics(state) {
+    var url = "https://lrclib.net/api/get?track_name=" + encodeURIComponent(state.title.textContent) +
+        "&artist_name=" + encodeURIComponent(state.artist.textContent);
+    if (state.album.textContent) url += "&album_name=" + encodeURIComponent(state.album.textContent);
+    var clock = currentLyricsClock(state);
+    if (clock && clock.duration && clock.duration >= 1 && clock.duration <= 3600) {
+        url += "&duration=" + Math.round(clock.duration);
+    }
+    var xhr = new XMLHttpRequest();
+    state.lyricsRequest = xhr;
+    lyricsRequestAllowedAt = Date.now() + 500;
+    function finish(status, completed) {
+        if (music !== state || state.lyricsRequest !== xhr) return false;
+        state.lyricsRequest = null;
+        state.lyricsStatus = status;
+        state.lyricsCompleted = completed;
+        renderLyrics(state);
+        return true;
+    }
+    xhr.onload = function () {
+        if (music !== state || state.lyricsRequest !== xhr) return;
+        if (xhr.status === 429 || xhr.status === 503) {
+            var retry = Number(xhr.getResponseHeader("Retry-After"));
+            if (!(retry > 0)) retry = 60;
+            lyricsRequestAllowedAt = Date.now() + retry * 1000 * (1 + Math.random() * 0.3);
+            finish("Lyrics service is busy. Reopen Lyrics later.", false);
+            return;
+        }
+        if (xhr.status === 404) { finish("No lyrics found for this track", true); return; }
+        if (xhr.status !== 200) { finish("Lyrics unavailable. Reopen Lyrics to retry.", false); return; }
+        var data;
+        try {
+            if (xhr.responseText.length > 262144) throw new Error("response too large");
+            data = JSON.parse(xhr.responseText);
+            if (!data || typeof data !== "object") throw new Error("invalid response");
+        } catch (err) { finish("Lyrics unavailable", false); return; }
+        if (data.instrumental) { finish("Instrumental track", true); return; }
+        state.lyricsLines = parseSyncedLyrics(data.syncedLyrics);
+        if (!state.lyricsLines.length && typeof data.plainLyrics === "string" && data.plainLyrics.length <= 65536) {
+            state.lyricsPlain = true;
+            var lines = data.plainLyrics.split(/\r?\n/).slice(0, 1000);
+            for (var i = 0; i < lines.length; i++) {
+                if (lines[i].trim()) state.lyricsLines.push({text:lines[i].trim().slice(0, 512)});
+            }
+        }
+        finish(state.lyricsLines.length ? "" : "No lyrics found for this track", true);
+    };
+    xhr.onerror = xhr.ontimeout = function () { finish("Lyrics connection failed. Reopen Lyrics to retry.", false); };
+    try {
+        xhr.open("GET", url, true);
+        xhr.setRequestHeader("X-User-Agent", "RPiPlay webOS (https://github.com/lonpetrov/RPiPlay)");
+        xhr.timeout = 8000;
+        xhr.send();
+    } catch (err) { finish("Lyrics connection failed. Reopen Lyrics to retry.", false); }
+}
+
+function renderLyrics(state) {
+    if (!state.lyricsVisible) return;
+    var lines = state.lyricsLines;
+    var index = -1, status = state.lyricsStatus;
+    var manual = state.lyricsPlain;
+    if (lines.length) {
+        var clock = currentLyricsClock(state);
+        manual = state.lyricsPlain || !clock;
+        if (manual) {
+            index = state.lyricsPage;
+            status = "";
+        } else {
+            index = lyricsLineAt(lines, clock.position);
+            status = "";
+        }
+    }
+    state.lyricsManual = !!manual;
+    var key = status + "|" + index + "|" + lines.length + "|" + manual;
+    if (state.lyricsRenderKey === key) return;
+    state.lyricsRenderKey = key;
+    state.lyricsMessage.textContent = status;
+    state.lyricsMessage.style.display = status ? "block" : "none";
+    for (var i = 0; i < 3; i++) {
+        var row = state.lyricsRows[i];
+        var lineIndex = manual ? index + i : index + i - 1;
+        var line = !status && lineIndex >= 0 && lineIndex < lines.length ? lines[lineIndex] : null;
+        row.textContent = line ? line.text : "";
+        row.className = "music-lyrics-line" + (!manual && i === 1 ? " active" : "");
+    }
+    state.lyricsSwitch.textContent = manual && lines.length ? "Up / Down: scroll  |  Blue / OK: Cover" : "Blue / OK: Cover";
+}
+
+function toggleLyrics(state) {
+    if (music !== state) return;
+    state.lyricsVisible = !state.lyricsVisible;
+    state.lyricsPanel.style.display = state.lyricsVisible ? "block" : "none";
+    state.cover.style.display = !state.lyricsVisible && state.artworkURL ? "block" : "none";
+    state.lyricsSwitch.textContent = state.lyricsVisible ? "Blue / OK: Cover" : "Blue / OK: Lyrics";
+    state.lyricsRenderKey = null;
+    if (state.lyricsVisible) {
+        if (state.artworkRequest || state.artworkPreload) {
+            if (state.artworkRequest) state.artworkRequest.abort();
+            state.artworkRequest = null;
+            if (state.artworkPreload) state.artworkPreload.onload = state.artworkPreload.onerror = null;
+            state.artworkPreload = null;
+            if (state.artworkPendingURL) window.URL.revokeObjectURL(state.artworkPendingURL);
+            state.artworkPendingURL = null;
+            state.artworkRevision = null;
+        }
+        renderLyrics(state);
+        scheduleLyricsRequest(state);
+        state.lyricsTimer = setInterval(function () { renderLyrics(state); }, 180);
+    } else {
+        clearInterval(state.lyricsTimer);
+        cancelLyricsRequest(state);
+        updateMusicArtwork(state, state.desiredArtwork || 0);
+    }
+}
+
+document.addEventListener("keydown", function (e) {
+    if (!music || document.getElementById("pin") || document.getElementById("notice") ||
+        document.getElementById("menu")) return;
+    if (e.keyCode === 406 || e.keyCode === 13) {
+        if (!e.repeat) toggleLyrics(music);
+    } else if (music.lyricsVisible && music.lyricsManual && (e.keyCode === 38 || e.keyCode === 40)) {
+        music.lyricsPage = Math.max(0, Math.min(Math.max(0, music.lyricsLines.length - 3),
+            music.lyricsPage + (e.keyCode === 38 ? -3 : 3)));
+        renderLyrics(music);
+    } else return;
+    e.preventDefault();
+    e.stopPropagation();
+}, true);
+
+
 function stopMusic() {
     if (!music) return;
     var previous = music;
     music = null;
     clearTimeout(previous.timer);
     clearInterval(previous.metadataTimer);
+    clearInterval(previous.lyricsTimer);
+    cancelLyricsRequest(previous);
     if (previous.request) previous.request.abort();
     if (previous.metadataRequest) previous.metadataRequest.abort();
     if (previous.artworkRequest) previous.artworkRequest.abort();
@@ -542,7 +800,7 @@ function setMusicArtwork(state, url) {
     state.artworkURL = url;
     if (url) {
         state.cover.src = url;
-        state.cover.style.display = "block";
+        state.cover.style.display = state.lyricsVisible ? "none" : "block";
     } else {
         state.cover.removeAttribute("src");
         state.cover.style.display = "none";
@@ -629,7 +887,8 @@ function pollMusicMetadata(state) {
         var title = metadata.title || "";
         var artist = metadata.artist || "";
         var album = metadata.album || "";
-        updateMusicArtwork(state, metadata.artwork || 0);
+        state.desiredArtwork = metadata.artwork || 0;
+        if (!state.lyricsVisible) updateMusicArtwork(state, state.desiredArtwork);
         if (state.title.textContent === title && state.artist.textContent === artist &&
             state.album.textContent === album) return;
         state.title.textContent = title;
@@ -639,6 +898,7 @@ function pollMusicMetadata(state) {
         state.artist.style.display = artist ? "block" : "none";
         state.album.style.display = album ? "block" : "none";
         state.idle.style.display = title || artist || album ? "none" : "block";
+        resetLyricsTrack(state);
         report("AirPlay Music metadata displayed (title=" + !!title + ", artist=" + !!artist +
                ", album=" + !!album + ")");
     };
@@ -653,10 +913,11 @@ function resetMusicQueue(state) {
     }
     state.pending = [];
     state.nextTime = 0;
+    state.lyricsSegments = [];
 }
 
 function queueMusic(state, data) {
-    if (!data || data.byteLength < 4 || data.byteLength % 4 !== 0) return;
+    if (!data || data.byteLength < 12 || data.byteLength % 4 !== 0) return;
     var pcm = new DataView(data);
     var generation = pcm.getUint32(0, true);
     if (state.generation !== generation) {
@@ -666,15 +927,17 @@ function queueMusic(state, data) {
         state.switchedTrack = switchedTrack;
         if (switchedTrack) report("AirPlay Music audio queue reset for new track");
     }
-    var frames = (pcm.byteLength - 4) / 4;
+    var frames = (pcm.byteLength - 12) / 4;
+    var position = pcm.getUint32(4, true);
+    var duration = pcm.getUint32(8, true);
     if (!frames) return;
     var context = state.context;
     var buffer = context.createBuffer(2, frames, 44100);
     var left = buffer.getChannelData(0);
     var right = buffer.getChannelData(1);
     for (var i = 0; i < frames; i++) {
-        left[i] = pcm.getInt16(4 + 4 * i, true) / 32768;
-        right[i] = pcm.getInt16(6 + 4 * i, true) / 32768;
+        left[i] = pcm.getInt16(12 + 4 * i, true) / 32768;
+        right[i] = pcm.getInt16(14 + 4 * i, true) / 32768;
     }
     var source = context.createBufferSource();
     source.buffer = buffer;
@@ -691,6 +954,7 @@ function queueMusic(state, data) {
     }
     state.switchedTrack = false;
     source.start(state.nextTime);
+    rememberLyricsSegment(state, position, duration, state.nextTime, buffer.duration);
     state.pending.push(source);
     state.nextTime += buffer.duration;
     if (!state.reported) {
@@ -762,6 +1026,12 @@ function startMusic(token) {
     var title = layer(caption, "title");
     var artist = layer(caption, "artist");
     var album = layer(caption, "album");
+    var lyricsPanel = layer(label, "lyrics");
+    var lyricsMessage = layer(lyricsPanel, "lyrics-message");
+    var lyricsRows = [];
+    for (var i = 0; i < 3; i++) lyricsRows.push(layer(lyricsPanel, "lyrics-line"));
+    var lyricsSwitch = layer(label, "lyrics-switch");
+    lyricsSwitch.textContent = "Blue / OK: Lyrics";
     idle.textContent = "AirPlay Music";
     title.style.display = artist.style.display = album.style.display = "none";
     document.body.style.background = "#000";
@@ -782,7 +1052,11 @@ function startMusic(token) {
     }
     var state = {token:token, context:context, label:label,
                  idle:idle, title:title, artist:artist, album:album,
-                 backdrop:backdrop, cover:cover, pending:[], nextTime:0};
+                 backdrop:backdrop, cover:cover, pending:[], nextTime:0,
+                 lyricsPanel:lyricsPanel, lyricsMessage:lyricsMessage, lyricsRows:lyricsRows,
+                 lyricsSwitch:lyricsSwitch, lyricsVisible:false, lyricsSegments:[], lyricsStatus:"",
+                 lyricsLines:[], lyricsPage:0};
+    lyricsSwitch.onclick = function () { toggleLyrics(state); };
     music = state;
     if (music.context.resume) music.context.resume();
     pollMusic(state);

@@ -7,7 +7,7 @@ name: build-release
 on:
   push:
     tags: ["v*"]
-    branches: [webos-port, webos39-codec-diagnostics, webos39-alac-playback]
+    branches: [webos-port, webos39-codec-diagnostics, webos39-alac-playback, webos39-lyrics]
   pull_request:
   workflow_dispatch:
 
@@ -19,6 +19,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Test lyrics UI
+        run: node webos-build/tests/lyrics-ui.test.js
 
       - name: Build (Docker cross-compile)
         run: ./webos-build/build.sh

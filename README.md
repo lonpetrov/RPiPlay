@@ -37,6 +37,17 @@ the screen off with AirPlay left on, now or after a chosen idle time.
 After installing or updating, restart the TV once: on webOS 2 installing
 an app leaves LG's video player stuck (a black screen) until a restart.
 
+## Lyrics in AirPlay Music (experimental)
+
+On the ALAC music screen, press the blue remote button (or OK) to switch
+between the cover and lyrics. The app requests lyrics from LRCLIB only
+when the lyrics view is enabled, sending the current track title, artist,
+album and, when available, duration. Timestamped lines follow the audio
+actually scheduled in Web Audio; the clock stops when the audio queue
+runs out. Use Up/Down to scroll when untimed lyrics are available or the
+sender has not provided a playback position yet. Internet connectivity and LRCLIB coverage
+are required. This is experimental and has not been verified on a TV.
+
 ## Who it's for
 
 LG TVs that lack AirPlay 2, roughly 2014–2018 models (webOS 1.x–4.0).

@@ -779,8 +779,8 @@ raop_handler_set_parameter(raop_conn_t *conn,
             memcpy(datastr, data, datalen);
             if ((datalen >= 10) && !strncmp(datastr, "progress: ", 10)) {
                 unsigned int start, curr, end;
-                sscanf(datastr+10, "%u/%u/%u", &start, &curr, &end);
-                raop_rtp_set_progress(conn->raop_rtp, start, curr, end);
+                if (sscanf(datastr+10, "%u/%u/%u", &start, &curr, &end) == 3)
+                    raop_rtp_set_progress(conn->raop_rtp, start, curr, end);
             }
         } else if (!conn->raop_rtp) {
             logger_log(conn->raop->logger, LOGGER_WARNING, "RAOP not initialized at SET_PARAMETER");

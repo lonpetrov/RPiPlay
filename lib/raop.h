@@ -54,7 +54,8 @@ struct raop_callbacks_s {
     void  (*display_pin)(void *cls, const char *pin);
     /* Optional standalone ALAC renderer. Its handle belongs to one RTP stream. */
     void *(*alac_start)(void);
-    void  (*alac_process)(void *stream, const unsigned char *data, unsigned int size);
+    void  (*alac_process)(void *stream, const unsigned char *data, unsigned int size, uint32_t rtp_timestamp);
+    void  (*alac_progress)(void *stream, unsigned int start, unsigned int curr, unsigned int end);
     void  (*alac_metadata)(void *stream, const unsigned char *data, unsigned int size, uint64_t timestamp);
     void  (*alac_artwork)(void *stream, const unsigned char *data, unsigned int size, uint64_t timestamp);
     void  (*alac_flush)(void *stream);

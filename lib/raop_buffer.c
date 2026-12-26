@@ -36,6 +36,7 @@ typedef struct {
     /* RTP header */
     unsigned short seqnum;
     uint64_t timestamp;
+    uint32_t rtp_timestamp;
 
     /* Payload data */
     unsigned int payload_size;
@@ -232,6 +233,8 @@ raop_buffer_enqueue(raop_buffer_t *raop_buffer, unsigned char *data, unsigned sh
     /* Update the raop_buffer entry header */
     entry->seqnum = seqnum;
     entry->timestamp = timestamp;
+    entry->rtp_timestamp = ((uint32_t)data[4] << 24) | ((uint32_t)data[5] << 16) |
+                           ((uint32_t)data[6] << 8) | (uint32_t)data[7];
     entry->filled = 1;
 
     entry->payload_data = malloc(payload_size);
@@ -252,7 +255,8 @@ raop_buffer_enqueue(raop_buffer_t *raop_buffer, unsigned char *data, unsigned sh
 }
 
 void *
-raop_buffer_dequeue(raop_buffer_t *raop_buffer, unsigned int *length, uint64_t *timestamp, int no_resend) {
+raop_buffer_dequeue_with_rtp(raop_buffer_t *raop_buffer, unsigned int *length, uint64_t *timestamp,
+                             uint32_t *rtp_timestamp, int no_resend) {
     assert(raop_buffer);
 
     /* Calculate number of entries in the current buffer */
@@ -285,11 +289,17 @@ raop_buffer_dequeue(raop_buffer_t *raop_buffer, unsigned int *length, uint64_t *
 
     /* Return entry payload buffer */
     *timestamp = entry->timestamp;
+    if (rtp_timestamp) *rtp_timestamp = entry->rtp_timestamp;
     *length = entry->payload_size;
     entry->payload_size = 0;
     void* data = entry->payload_data;
     entry->payload_data = NULL;
     return data;
+}
+
+void *
+raop_buffer_dequeue(raop_buffer_t *raop_buffer, unsigned int *length, uint64_t *timestamp, int no_resend) {
+    return raop_buffer_dequeue_with_rtp(raop_buffer, length, timestamp, NULL, no_resend);
 }
 
 void raop_buffer_handle_resends(raop_buffer_t *raop_buffer, raop_resend_cb_t resend_cb, void *opaque) {

@@ -33,6 +33,9 @@ typedef struct {
     AVFrame *frame;
     char token[WEBOS_MUSIC_TOKEN_LEN + 1];
     int16_t pcm[PCM_CAPACITY][2];
+    uint32_t pcm_rtp[PCM_CAPACITY];
+    uint32_t progress_start;
+    uint32_t progress_duration;
     unsigned read_pos;
     unsigned count;
     uint32_t generation;
@@ -98,7 +101,7 @@ void *webos_alac_start(void) {
     return stream;
 }
 
-static void queue_frame(music_stream_t *stream) {
+static void queue_frame(music_stream_t *stream, uint32_t rtp_timestamp) {
     AVFrame *frame = stream->frame;
     if (frame->format != AV_SAMPLE_FMT_S16P || frame->ch_layout.nb_channels != 2 ||
         frame->sample_rate != 44100 || frame->nb_samples < 1 || frame->nb_samples > 352)
@@ -116,6 +119,7 @@ static void queue_frame(music_stream_t *stream) {
             unsigned pos = (stream->read_pos + stream->count) % PCM_CAPACITY;
             stream->pcm[pos][0] = left[i];
             stream->pcm[pos][1] = right[i];
+            stream->pcm_rtp[pos] = rtp_timestamp + (uint32_t)i;
             stream->count++;
         }
     }
@@ -127,7 +131,7 @@ static void queue_frame(music_stream_t *stream) {
     }
 }
 
-void webos_alac_process(void *handle, const unsigned char *data, unsigned int size) {
+void webos_alac_process(void *handle, const unsigned char *data, unsigned int size, uint32_t rtp_timestamp) {
     music_stream_t *stream = handle;
     if (!size || size > MAX_ALAC_PACKET || av_new_packet(stream->packet, (int)size) < 0)
         return;
@@ -136,7 +140,8 @@ void webos_alac_process(void *handle, const unsigned char *data, unsigned int si
     av_packet_unref(stream->packet);
     if (ret >= 0) {
         while ((ret = avcodec_receive_frame(stream->decoder, stream->frame)) == 0) {
-            queue_frame(stream);
+            queue_frame(stream, rtp_timestamp);
+            rtp_timestamp += (uint32_t)stream->frame->nb_samples;
             av_frame_unref(stream->frame);
         }
     }
@@ -145,6 +150,18 @@ void webos_alac_process(void *handle, const unsigned char *data, unsigned int si
         fflush(stdout);
         stream->reported_error = 1;
     }
+}
+
+/* AirPlay progress uses unsigned 32-bit sample clocks. Subtraction intentionally
+ * wraps, so playback near the RTP rollover remains correctly positioned. */
+void webos_alac_progress(void *handle, unsigned int start, unsigned int curr, unsigned int end) {
+    music_stream_t *stream = handle;
+    uint32_t duration = (uint32_t)(end - start);
+    uint32_t position = (uint32_t)(curr - start);
+    pthread_mutex_lock(&lock);
+    stream->progress_start = (uint32_t)start;
+    stream->progress_duration = (duration && duration <= 3600U * 44100U && position <= duration) ? duration : 0;
+    pthread_mutex_unlock(&lock);
 }
 
 static void copy_dmap_text(char *text, const unsigned char *value, size_t size) {
@@ -362,15 +379,30 @@ int webos_music_read(const char *token, unsigned char *response) {
         return -1;
     }
     AV_WL32(response, stream->generation);
-    unsigned max_frames = (WEBOS_MUSIC_RESPONSE_SIZE - 4) / sizeof(stream->pcm[0]);
+    unsigned max_frames = (WEBOS_MUSIC_RESPONSE_SIZE - WEBOS_MUSIC_HEADER_SIZE) / sizeof(stream->pcm[0]);
     unsigned frames = stream->count < max_frames ? stream->count : max_frames;
+    uint32_t position = UINT32_MAX;
+    uint32_t first_rtp = 0;
+    if (frames) {
+        first_rtp = stream->pcm_rtp[stream->read_pos];
+        uint32_t offset = first_rtp - stream->progress_start;
+        if (stream->progress_duration && offset <= stream->progress_duration) position = offset;
+    }
+    AV_WL32(response + 4, position);
+    AV_WL32(response + 8, stream->progress_duration);
     for (unsigned i = 0; i < frames; i++) {
         unsigned pos = (stream->read_pos + i) % PCM_CAPACITY;
-        AV_WL16(response + 4 + 4 * i, (uint16_t)stream->pcm[pos][0]);
-        AV_WL16(response + 6 + 4 * i, (uint16_t)stream->pcm[pos][1]);
+        /* A packet loss or seek is a timing discontinuity. Start a new response
+         * rather than assigning the wrong position to the later frames. */
+        if (stream->pcm_rtp[pos] != first_rtp + i) {
+            frames = i;
+            break;
+        }
+        AV_WL16(response + WEBOS_MUSIC_HEADER_SIZE + 4 * i, (uint16_t)stream->pcm[pos][0]);
+        AV_WL16(response + WEBOS_MUSIC_HEADER_SIZE + 2 + 4 * i, (uint16_t)stream->pcm[pos][1]);
     }
     stream->read_pos = (stream->read_pos + frames) % PCM_CAPACITY;
     stream->count -= frames;
     pthread_mutex_unlock(&lock);
-    return 4 + 4 * frames;
+    return WEBOS_MUSIC_HEADER_SIZE + 4 * frames;
 }
